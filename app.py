@@ -15,7 +15,7 @@ if "GEMINI_API_KEY" not in st.secrets:
 client = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
 with st.expander("사용 가능한 모델 목록 확인"):
     st.write([m.name for m in client.models.list()])
-MODEL_ID = "gemini-2.0-flash"
+MODEL_ID = "models/gemini-2.5-flash-lite"
 
 # 상태 초기화
 for key, default in {
