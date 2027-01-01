@@ -1,4 +1,14 @@
+import io
 import json
+import mimetypes
+import struct
+import zipfile
+import zlib
+import xml.etree.ElementTree as ET
+
+import docx
+import olefile
+import openpyxl
 import streamlit as st
 from google import genai
 from google.genai import types
@@ -13,9 +23,8 @@ if "GEMINI_API_KEY" not in st.secrets:
     st.stop()
 
 client = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
-with st.expander("사용 가능한 모델 목록 확인"):
-    st.write([m.name for m in client.models.list()])
 MODEL_ID = "gemini-3.5-flash-lite"
+
 # 상태 초기화
 for key, default in {
     "file_bytes": None,
@@ -45,6 +54,78 @@ else:
 
 st.divider()
 
+# --- 워드/엑셀/한글 텍스트 추출 함수 ---
+def extract_office_text(file_bytes: bytes, ext: str) -> str:
+    ext = ext.lower()
+
+    if ext == "docx":
+        doc = docx.Document(io.BytesIO(file_bytes))
+        lines = [p.text for p in doc.paragraphs if p.text.strip()]
+        for table in doc.tables:
+            for row in table.rows:
+                lines.append(" | ".join(cell.text.strip() for cell in row.cells))
+        return "\n".join(lines)
+
+    if ext == "xlsx":
+        wb = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True)
+        lines = []
+        for sheet in wb.worksheets:
+            lines.append(f"[시트: {sheet.title}]")
+            for row in sheet.iter_rows(values_only=True):
+                row_text = [str(v) for v in row if v is not None]
+                if row_text:
+                    lines.append(" | ".join(row_text))
+        return "\n".join(lines)
+
+    if ext == "hwpx":
+        texts = []
+        with zipfile.ZipFile(io.BytesIO(file_bytes)) as zf:
+            sections = sorted(
+                name for name in zf.namelist()
+                if name.startswith("Contents/section") and name.endswith(".xml")
+            )
+            for sec in sections:
+                root = ET.fromstring(zf.read(sec))
+                for elem in root.iter():
+                    if elem.tag.endswith("}t") and elem.text:
+                        texts.append(elem.text)
+        return "\n".join(texts)
+
+    if ext == "hwp":
+        ole = olefile.OleFileIO(io.BytesIO(file_bytes))
+        try:
+            header = ole.openstream("FileHeader").read()
+            is_compressed = (header[36] & 1) == 1
+            sections = sorted(
+                [d for d in ole.listdir() if d[0] == "BodyText" and d[1].startswith("Section")],
+                key=lambda x: int(x[1].replace("Section", "")),
+            )
+            texts = []
+            for sec in sections:
+                data = ole.openstream(sec).read()
+                if is_compressed:
+                    data = zlib.decompress(data, -15)
+                i = 0
+                while i < len(data):
+                    rec_header = struct.unpack_from("<I", data, i)[0]
+                    rec_type = rec_header & 0x3FF
+                    rec_len = (rec_header >> 20) & 0xFFF
+                    i += 4
+                    if rec_len == 0xFFF:
+                        rec_len = struct.unpack_from("<I", data, i)[0]
+                        i += 4
+                    if rec_type == 67:  # HWPTAG_PARA_TEXT
+                        raw_text = data[i : i + rec_len].decode("utf-16le", errors="ignore")
+                        cleaned = "".join(ch for ch in raw_text if ch >= " " or ch in "\n\t")
+                        if cleaned.strip():
+                            texts.append(cleaned.strip())
+                    i += rec_len
+            return "\n".join(texts)
+        finally:
+            ole.close()
+
+    return ""
+
 # --- 퀴즈 생성 함수 ---
 def generate_quiz(file_bytes: bytes, mime_type: str, focus_topics: str = ""):
     focus_msg = f"특히 다음 취약 개념 중심으로 새로운 응용 문제를 출제해줘: {focus_topics}" if focus_topics else ""
@@ -71,23 +152,42 @@ def generate_quiz(file_bytes: bytes, mime_type: str, focus_topics: str = ""):
     return json.loads(response.text)
 
 # ==========================================
-# 1단계: 공부 파일 올리기 (PDF, TXT, 사진)
+# 1단계: 공부 파일 올리기 (PDF, TXT, 사진, 워드, 엑셀, 한글)
 # ==========================================
 st.subheader("1️⃣ 공부한 자료 올리기")
 uploaded_file = st.file_uploader(
-    "PDF, 텍스트 파일 또는 필기 사진을 선택하세요",
-    type=["pdf", "txt", "png", "jpg", "jpeg"],
+    "PDF, 텍스트, 사진, 워드(docx), 엑셀(xlsx), 한글(hwp/hwpx) 파일을 선택하세요",
+    type=["pdf", "txt", "png", "jpg", "jpeg", "docx", "xlsx", "hwp", "hwpx"],
 )
 
 if uploaded_file and st.button("📝 핵심 퀴즈 생성하기", use_container_width=True):
     with st.spinner("자료를 분석해 핵심 퀴즈를 만드는 중입니다..."):
-        st.session_state.file_bytes = uploaded_file.getvalue()
-        st.session_state.file_mime = uploaded_file.type or "text/plain"
-        st.session_state.quiz = generate_quiz(st.session_state.file_bytes, st.session_state.file_mime)
-        st.session_state.submitted = False
-        st.session_state.wrong_questions = []
-        st.session_state.chat_history = []
-        st.rerun()
+        try:
+            raw_bytes = uploaded_file.getvalue()
+            ext = uploaded_file.name.rsplit(".", 1)[-1].lower()
+
+            if ext in ["docx", "xlsx", "hwp", "hwpx"]:
+                extracted_text = extract_office_text(raw_bytes, ext)
+                if not extracted_text.strip():
+                    st.error("파일에서 텍스트를 추출하지 못했습니다. (암호가 걸려 있거나 이미지만 있는 문서일 수 있습니다.)")
+                    st.stop()
+                st.session_state.file_bytes = extracted_text.encode("utf-8")
+                st.session_state.file_mime = "text/plain"
+            else:
+                guessed_mime, _ = mimetypes.guess_type(uploaded_file.name)
+                st.session_state.file_bytes = raw_bytes
+                st.session_state.file_mime = uploaded_file.type or guessed_mime or "text/plain"
+
+            st.session_state.quiz = generate_quiz(
+                st.session_state.file_bytes,
+                st.session_state.file_mime,
+            )
+            st.session_state.submitted = False
+            st.session_state.wrong_questions = []
+            st.session_state.chat_history = []
+            st.rerun()
+        except Exception as e:
+            st.error(f"퀴즈 생성 중 오류가 발생했습니다: {e}")
 
 # ==========================================
 # 2단계: 퀴즈 풀기 & 채점
