@@ -1,2 +1,7 @@
 streamlit
 google-genai
+streamlit
+google-genai
+python-docx
+openpyxl
+olefile
